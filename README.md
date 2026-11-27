@@ -15,6 +15,25 @@ komut satırından yöneten küçük bir araç. Check Point'in kendi CLI'ı `tra
   ekranında takılıyor. `cpvpn` bu yarım bağlantıyı iptal edip kendisi bağlanır. İsterseniz
   arayüzün otomatik açılmasını tamamen kapatır.
 
+## Gereksinimler
+
+`cpvpn` kendi başına bir VPN istemcisi değildir, Check Point'in istemcisini yönetir.
+Kullanmadan önce:
+
+1. **Check Point Endpoint Security VPN** macOS'a kurulu olmalı. Kurulum dosyasını genelde
+   kurumunuzun bilgi işlem birimi verir. `cpvpn` şu aracı kullanır:
+   `/Library/Application Support/Checkpoint/Endpoint Connect/trac`
+   Bu araç yoksa `cpvpn` hiçbir komutu çalıştırmaz.
+2. Bağlanılacak **site (gateway) istemcide bir kez tanımlanmış** olmalı. Bunu arayüzden
+   yapabilirsiniz ya da komut satırından:
+   ```sh
+   "/Library/Application Support/Checkpoint/Endpoint Connect/trac" create -s vpn.sirket.com
+   ```
+3. Kimlik doğrulama **kullanıcı adı + şifre** ile yapılıyor olmalı (bkz. Sınırlamalar).
+
+Ayarlar ve şifre repoda değil, her bilgisayarın kendi `~/.config/cpvpn` dizininde ve
+Keychain'inde tutulur. Yeni bir bilgisayarda `cpvpn setup` komutunu yeniden çalıştırmanız gerekir.
+
 ## Kurulum
 
 ```sh
