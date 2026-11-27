@@ -1,0 +1,5 @@
+# cpvpn: yalnızca Check Point servisini başlatma/durdurma komutlarına şifresiz izin verir.
+__USER__ ALL=(root) NOPASSWD: /bin/launchctl print system/com.checkpoint.epc.service, \
+    /bin/launchctl bootstrap system /Library/LaunchDaemons/com.checkpoint.epc.service.plist, \
+    /bin/launchctl kickstart -k system/com.checkpoint.epc.service, \
+    /bin/launchctl bootout system/com.checkpoint.epc.service

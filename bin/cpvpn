@@ -1,0 +1,292 @@
+#!/bin/zsh
+# cpvpn — Check Point Endpoint Security VPN (macOS) için GUI'siz komut satırı yöneticisi.
+#
+# Kullanım:
+#   cpvpn setup              site + kullanıcı adı kaydet, şifreyi Keychain'e koy
+#   cpvpn connect            bağlan (otomatik yeniden bağlanmayı da açar)
+#   cpvpn disconnect         bağlantıyı kes (otomatik yeniden bağlanma durur)
+#   cpvpn status             servis, bağlantı ve watch durumu
+#   cpvpn watch              ön planda izle / yeniden bağlan (LaunchAgent bunu çalıştırır)
+#   cpvpn start-service      Check Point servisini (TracSrvWrapper) başlat
+#   cpvpn stop-service       servisi durdur
+#   cpvpn restart-service    servisi yeniden başlat
+#   cpvpn gui off|on         Check Point arayüzünün otomatik açılmasını kapat/aç
+#   cpvpn install-agent      arka plan watch servisini kur
+#   cpvpn uninstall-agent    arka plan watch servisini kaldır
+#   cpvpn log [n]            Check Point servis logu (son n satır)
+#   cpvpn watch-log [n]      cpvpn watch logu (son n satır)
+#   cpvpn version
+
+set -u
+
+VERSION="0.2.0"
+
+CPDIR="/Library/Application Support/Checkpoint/Endpoint Connect"
+TRAC="$CPDIR/trac"
+DAEMON_PLIST="/Library/LaunchDaemons/com.checkpoint.epc.service.plist"
+DAEMON_LABEL="com.checkpoint.epc.service"
+GUI_LABEL="com.checkpoint.eps.gui"
+GUI_APP="Endpoint Security VPN"
+
+CONF_DIR="$HOME/.config/cpvpn"
+CONF="$CONF_DIR/config"
+PAUSE_FILE="$CONF_DIR/paused"
+KC_SERVICE="cpvpn"
+AGENT_LABEL="io.github.cpvpn.watch"
+AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+WATCH_LOG="$CONF_DIR/watch.log"
+
+CHECK_INTERVAL="${CPVPN_INTERVAL:-30}"   # saniye
+MAX_BACKOFF=300
+RENEW_BEFORE="${CPVPN_RENEW_BEFORE:-600}"  # oturum dolmadan bu kadar saniye önce yenile
+
+log()    { print -r -- "[$(date '+%F %T')] $*"; }
+die()    { print -u2 -r -- "cpvpn: $*"; exit 1; }
+notify() { osascript -e "display notification \"$1\" with title \"Check Point VPN\"" >/dev/null 2>&1 || true; }
+
+load_conf() {
+  [[ -f "$CONF" ]] || die "önce 'cpvpn setup' çalıştırın"
+  source "$CONF"
+  [[ -n "${SITE:-}" && -n "${VPN_USER:-}" ]] || die "config eksik: $CONF"
+}
+
+get_password() {
+  security find-generic-password -s "$KC_SERVICE" -a "$VPN_USER" -w 2>/dev/null
+}
+
+# ---------- Check Point servisi ----------
+
+service_running() {
+  ! "$TRAC" info 2>&1 | grep -qi "service is not started"
+}
+
+# $1 = "-n" verilirse şifre sormaz (arka plan için); sudoers kuralı kuruluysa zaten sormaz
+start_service() {
+  local nopw="${1:-}"
+  service_running && return 0
+  log "Check Point servisi başlatılıyor..."
+  if ! sudo $nopw /bin/launchctl print "system/$DAEMON_LABEL" >/dev/null 2>&1; then
+    sudo $nopw /bin/launchctl bootstrap system "$DAEMON_PLIST" 2>/dev/null
+  fi
+  sudo $nopw /bin/launchctl kickstart -k "system/$DAEMON_LABEL" 2>/dev/null
+  for _ in {1..20}; do
+    service_running && { log "servis hazır"; return 0; }
+    sleep 1
+  done
+  log "servis başlatılamadı (sudoers kuralı kurulu mu? ./install.sh)"
+  return 1
+}
+
+stop_service() {
+  log "Check Point servisi durduruluyor..."
+  sudo /bin/launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true
+}
+
+# ---------- bağlantı ----------
+
+conn_status() {
+  "$TRAC" info -s "$SITE" 2>/dev/null | awk -F': *' 'tolower($1) ~ /^[ \t]*status$/ {print tolower($2); exit}'
+}
+
+is_connected() { [[ "$(conn_status)" == connected ]]; }
+
+# Oturumun dolmasına kalan süre (saniye); bilinmiyorsa boş
+remaining_secs() {
+  "$TRAC" info -s "$SITE" 2>/dev/null | awk '
+    /remaining time:/ { v = $0; sub(/.*remaining time:[ \t]*/, "", v)
+                       n = split(v, t, ":"); s = 0
+                       for (i = 1; i <= n; i++) s = s * 60 + t[i]; print s; exit }'
+}
+
+# Gateway'in yeniden şifre sormasından önce oturumu sessizce yenile
+renew_session() {
+  log "oturum süresi doluyor, önceden yenileniyor"
+  "$TRAC" disconnect >/dev/null 2>&1; sleep 3
+  do_connect >/dev/null
+}
+
+do_connect() {
+  local pw out
+  pw="$(get_password)" || { log "Keychain'de şifre yok, 'cpvpn setup' çalıştırın"; return 1; }
+  # Servisin 'always connect' ile başlatıp şifre beklerken takılan yarım bağlantısını iptal et
+  if [[ "$(conn_status)" == connecting* ]]; then
+    log "yarım kalmış bağlantı iptal ediliyor"
+    "$TRAC" disconnect >/dev/null 2>&1; sleep 3
+  fi
+  out="$("$TRAC" connect -s "$SITE" -u "$VPN_USER" -p "$pw" 2>&1)"
+  if print -r -- "$out" | grep -qi "previous connection"; then
+    "$TRAC" disconnect >/dev/null 2>&1; sleep 3
+    out="$("$TRAC" connect -s "$SITE" -u "$VPN_USER" -p "$pw" 2>&1)"
+  fi
+  unset pw
+  print -r -- "$out" | grep -viE "password|\.\.\.\.\.\.\.\.$"
+  for _ in {1..10}; do is_connected && return 0; sleep 2; done
+  return 1
+}
+
+# ---------- komutlar ----------
+
+cmd_setup() {
+  mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+  service_running || start_service
+  if service_running; then
+    print "Tanımlı bağlantılar:"
+    "$TRAC" info 2>&1 | grep -E "^Conn " | sed -E 's/^Conn ([^:]+):.*/  \1/'
+  fi
+  local site user pw
+  read "site?Site adı (ör. vpn.sirket.com): "
+  read "user?Kullanıcı adı: "
+  read -s "pw?Şifre (Keychain'e kaydedilecek): "; print
+  [[ -n "$site" && -n "$user" && -n "$pw" ]] || die "boş değer girildi"
+  security add-generic-password -U -s "$KC_SERVICE" -a "$user" -w "$pw" \
+    -T /usr/bin/security >/dev/null || die "Keychain'e yazılamadı"
+  unset pw
+  printf 'SITE=%q\nVPN_USER=%q\n' "$site" "$user" > "$CONF"
+  chmod 600 "$CONF"
+  log "kaydedildi: $CONF (şifre Keychain'de, servis adı '$KC_SERVICE')"
+}
+
+cmd_connect() {
+  load_conf
+  rm -f "$PAUSE_FILE"
+  service_running || start_service || exit 1
+  if is_connected; then log "zaten bağlı"; return 0; fi
+  log "bağlanılıyor: $SITE"
+  if do_connect; then log "bağlandı"; notify "Bağlandı"
+  else die "bağlantı başarısız ('cpvpn log' ile bakın)"; fi
+}
+
+cmd_disconnect() {
+  mkdir -p "$CONF_DIR"; touch "$PAUSE_FILE"
+  if service_running; then "$TRAC" disconnect 2>&1 | grep -v '^$'; fi
+  log "bağlantı kesildi; otomatik yeniden bağlanma 'cpvpn connect' diyene kadar durdu"
+}
+
+cmd_status() {
+  if service_running; then
+    print "servis : çalışıyor"
+    if [[ -f "$CONF" ]]; then
+      load_conf
+      local info; info="$("$TRAC" info -s "$SITE" 2>/dev/null)"
+      print "site   : $SITE"
+      print "durum  : $(conn_status)"
+      print -r -- "$info" | awk '/remaining time:/ {v=$0; sub(/.*remaining time:[ \t]*/, "", v); print "kalan  : " v}'
+    fi
+  else
+    print "servis : KAPALI"
+  fi
+  if launchctl print "gui/$UID/$AGENT_LABEL" >/dev/null 2>&1; then
+    print -n "watch  : çalışıyor"
+  else
+    print -n "watch  : kurulu değil (cpvpn install-agent)"
+  fi
+  [[ -f "$PAUSE_FILE" ]] && print " (duraklatıldı — 'cpvpn connect' ile devam)" || print
+}
+
+cmd_watch() {
+  load_conf
+  local backoff=$CHECK_INTERVAL was_connected=0 paused_logged=0
+  log "watch başladı (site=$SITE, aralık=${CHECK_INTERVAL}s)"
+  while true; do
+    if [[ -f "$PAUSE_FILE" ]]; then
+      (( paused_logged )) || { log "duraklatıldı"; paused_logged=1; }
+      was_connected=0; sleep $CHECK_INTERVAL; continue
+    fi
+    paused_logged=0
+
+    if ! service_running; then
+      log "Check Point servisi kapalı, başlatılıyor"
+      if ! start_service -n; then
+        notify "Servis başlatılamadı. Terminalde: cpvpn start-service"
+        sleep $MAX_BACKOFF; continue
+      fi
+    fi
+
+    if is_connected; then
+      (( was_connected )) || log "bağlı"
+      was_connected=1; backoff=$CHECK_INTERVAL
+      local rem; rem="$(remaining_secs)"
+      if [[ -n "$rem" ]] && (( rem < RENEW_BEFORE )); then
+        if renew_session; then log "oturum yenilendi"; notify "VPN oturumu yenilendi"
+        else log "yenileme başarısız, tekrar denenecek"; was_connected=0; fi
+      fi
+    else
+      (( was_connected )) && { log "bağlantı koptu / oturum süresi doldu"; notify "Bağlantı koptu, yeniden bağlanılıyor"; }
+      was_connected=0
+      log "yeniden bağlanılıyor..."
+      if do_connect >/dev/null; then
+        log "yeniden bağlandı"; notify "VPN yeniden bağlandı"
+        was_connected=1; backoff=$CHECK_INTERVAL
+      else
+        log "başarısız, ${backoff}s sonra tekrar"
+        sleep $backoff
+        (( backoff = backoff * 2 > MAX_BACKOFF ? MAX_BACKOFF : backoff * 2 ))
+        continue
+      fi
+    fi
+    sleep $CHECK_INTERVAL
+  done
+}
+
+cmd_gui() {
+  case "${1:-}" in
+    off)
+      launchctl disable "gui/$UID/$GUI_LABEL"
+      launchctl bootout "gui/$UID/$GUI_LABEL" 2>/dev/null
+      osascript -e "quit app \"$GUI_APP\"" >/dev/null 2>&1
+      pkill -x Endpoint_Security_VPN 2>/dev/null
+      log "Check Point arayüzü kapatıldı ve otomatik açılması engellendi" ;;
+    on)
+      launchctl enable "gui/$UID/$GUI_LABEL"
+      launchctl bootstrap "gui/$UID" "/Library/LaunchAgents/$GUI_LABEL.plist" 2>/dev/null
+      log "Check Point arayüzü tekrar etkin" ;;
+    *) die "kullanım: cpvpn gui off|on" ;;
+  esac
+}
+
+cmd_install_agent() {
+  load_conf
+  local self="${0:A}"
+  mkdir -p "$HOME/Library/LaunchAgents" "$CONF_DIR"
+  cat > "$AGENT_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$AGENT_LABEL</string>
+  <key>ProgramArguments</key><array><string>$self</string><string>watch</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>$WATCH_LOG</string>
+  <key>StandardErrorPath</key><string>$WATCH_LOG</string>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$UID/$AGENT_LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$UID" "$AGENT_PLIST" && log "watch servisi kuruldu (log: $WATCH_LOG)"
+}
+
+cmd_uninstall_agent() {
+  launchctl bootout "gui/$UID/$AGENT_LABEL" 2>/dev/null
+  rm -f "$AGENT_PLIST"; log "watch servisi kaldırıldı"
+}
+
+[[ -x "$TRAC" ]] || die "Check Point Endpoint Security VPN bulunamadı: $TRAC"
+
+case "${1:-status}" in
+  setup)            cmd_setup ;;
+  connect|c)        cmd_connect ;;
+  disconnect|d)     cmd_disconnect ;;
+  status|s)         cmd_status ;;
+  watch)            cmd_watch ;;
+  start-service)    start_service ;;
+  stop-service)     stop_service ;;
+  restart-service)  stop_service; sleep 2; start_service ;;
+  gui)              cmd_gui "${2:-}" ;;
+  install-agent)    cmd_install_agent ;;
+  uninstall-agent)  cmd_uninstall_agent ;;
+  log)              tail -n "${2:-50}" "$CPDIR/helpdesk.log" ;;
+  watch-log)        tail -n "${2:-50}" "$WATCH_LOG" ;;
+  version|-v)       print "cpvpn $VERSION" ;;
+  help|-h|--help)   sed -n '2,21p' "${0:A}" | sed 's/^# \{0,1\}//' ;;
+  *)                sed -n '2,21p' "${0:A}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
